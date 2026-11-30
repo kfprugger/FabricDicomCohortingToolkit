@@ -30,6 +30,9 @@ param proxyImage string
 @description('ACR name for proxy container image (globally unique)')
 param acrName string = '${replace(baseName, '-', '')}${uniqueString(resourceGroup().id)}acr'
 
+@description('Optional subnet resource ID (/23 or larger) for VNet-integrated Container Apps environment when Fabric WSPL is enabled')
+param infrastructureSubnetId string = ''
+
 // Log Analytics Workspace
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
   name: '${baseName}-logs'
@@ -51,10 +54,14 @@ resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
 }
 
 // Container Apps Environment
-resource containerEnv 'Microsoft.App/managedEnvironments@2023-05-01' = {
+resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: '${baseName}-env'
   location: location
   properties: {
+    vnetConfiguration: empty(infrastructureSubnetId) ? null : {
+      infrastructureSubnetId: infrastructureSubnetId
+      internal: false
+    }
     appLogsConfiguration: {
       destination: 'log-analytics'
       logAnalyticsConfiguration: {
@@ -66,7 +73,7 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2023-05-01' = {
 }
 
 // DICOMweb Proxy Container App
-resource proxy 'Microsoft.App/containerApps@2023-05-01' = {
+resource proxy 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${baseName}-proxy'
   location: location
   identity: {

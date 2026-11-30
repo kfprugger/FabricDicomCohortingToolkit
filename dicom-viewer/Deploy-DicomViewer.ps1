@@ -47,6 +47,7 @@ param(
     [switch]$SkipOhifBuild,
     [string]$FabricSqlEndpoint = "",
     [switch]$AllowManualSqlEndpointPrompt,
+    [string]$InfrastructureSubnetId = "",
     [switch]$Force
 )
 
@@ -304,19 +305,29 @@ Write-Host "  \u2713 SQL Endpoint: $fabricServer" -ForegroundColor Green
 Write-Host "  \u2713 Database: $silverLhName" -ForegroundColor Green
 
 # ── Idempotent check: compare with previous deployment state ──
+$previousState = $null
+if (Test-Path $stateFile) {
+    try { $previousState = Get-Content $stateFile | ConvertFrom-Json } catch { $previousState = $null }
+}
+$effectiveInfrastructureSubnetId = $InfrastructureSubnetId
+if ([string]::IsNullOrWhiteSpace($effectiveInfrastructureSubnetId) -and $previousState -and $previousState.PSObject.Properties["infrastructureSubnetId"]) {
+    $effectiveInfrastructureSubnetId = [string]$previousState.infrastructureSubnetId
+}
 $currentState = @{
-    fabricWorkspace = $FabricWorkspaceName
-    fabricServer    = $fabricServer
-    fabricDatabase  = $silverLhName
-    resourceGroup   = $ResourceGroup
+    fabricWorkspace        = $FabricWorkspaceName
+    fabricServer           = $fabricServer
+    fabricDatabase         = $silverLhName
+    resourceGroup          = $ResourceGroup
+    infrastructureSubnetId = $effectiveInfrastructureSubnetId
 }
 
 $needsRedeploy = $true
-if ((Test-Path $stateFile) -and -not $Force) {
-    $previousState = Get-Content $stateFile | ConvertFrom-Json
+if ($previousState -and -not $Force) {
+    $prevSubnet = if ($previousState.PSObject.Properties["infrastructureSubnetId"]) { [string]$previousState.infrastructureSubnetId } else { "" }
     if ($previousState.fabricServer -eq $fabricServer -and
         $previousState.fabricDatabase -eq $silverLhName -and
-        $previousState.resourceGroup -eq $ResourceGroup) {
+        $previousState.resourceGroup -eq $ResourceGroup -and
+        $prevSubnet -eq $effectiveInfrastructureSubnetId) {
         Write-Host "`n  ✓ Deployment state unchanged — verifying live proxy/SWA/index health." -ForegroundColor Green
         $previousHealthy = Test-DicomViewerDeploymentHealth -ResourceGroup $ResourceGroup -ProxyName $previousState.proxyName -SwaName $previousState.swaName -SwaHostname $previousState.swaHostname -ViewerUrl $previousState.viewerUrl
         if ($previousHealthy) {
@@ -428,10 +439,31 @@ Write-Host "  Image built: $proxyImageReference" -ForegroundColor Green
 
 # ── 3. Deploy Bicep (infra + Container App referencing the image) ──
 Write-Host "`n[3/6] Deploying infrastructure..." -ForegroundColor Yellow
+$existingEnvJson = az containerapp env show --resource-group $ResourceGroup --name "${BaseName}-env" -o json 2>$null
+if ($LASTEXITCODE -eq 0 -and $existingEnvJson) {
+    $existingEnvObj = $existingEnvJson | ConvertFrom-Json
+    $existingEnvSubnet = [string]$existingEnvObj.properties.vnetConfiguration.infrastructureSubnetId
+    if ($existingEnvSubnet -ne $effectiveInfrastructureSubnetId) {
+        Write-Host "  ! Container Apps Environment '${BaseName}-env' subnet changed ('$existingEnvSubnet' -> '$effectiveInfrastructureSubnetId'); removing attached apps/jobs and recreating '${BaseName}-env'..." -ForegroundColor Yellow
+        $envId = [string]$existingEnvObj.id
+        $attachedApps = @(az containerapp list --resource-group $ResourceGroup --query "[?properties.managedEnvironmentId=='$envId'].name" -o tsv 2>$null)
+        foreach ($ca in $attachedApps | Where-Object { $_ }) {
+            az containerapp delete --resource-group $ResourceGroup --name $ca --yes --only-show-errors | Out-Null
+            Assert-LastExitCode "Delete attached Container App '$ca'"
+        }
+        $attachedJobs = @(az containerapp job list --resource-group $ResourceGroup --query "[?properties.environmentId=='$envId'].name" -o tsv 2>$null)
+        foreach ($cj in $attachedJobs | Where-Object { $_ }) {
+            az containerapp job delete --resource-group $ResourceGroup --name $cj --yes --only-show-errors | Out-Null
+            Assert-LastExitCode "Delete attached Container Apps Job '$cj'"
+        }
+        az containerapp env delete --resource-group $ResourceGroup --name "${BaseName}-env" --yes --only-show-errors | Out-Null
+        Assert-LastExitCode "Delete Container Apps Environment '${BaseName}-env'"
+    }
+}
 $deploymentRaw = az deployment group create `
     --resource-group $ResourceGroup `
     --template-file "$scriptDir/infra/main.bicep" `
-    --parameters baseName=$BaseName swaName=$effectiveSwaName location=$Location swaLocation=$SwaLocation fabricSqlServer=$fabricServer fabricSqlDatabase=$silverLhName acrName=$acrNameParam proxyImage=$proxyImageReference `
+    --parameters baseName=$BaseName swaName=$effectiveSwaName location=$Location swaLocation=$SwaLocation fabricSqlServer=$fabricServer fabricSqlDatabase=$silverLhName acrName=$acrNameParam proxyImage=$proxyImageReference infrastructureSubnetId=$effectiveInfrastructureSubnetId `
     --query "properties.outputs" `
     --output json
 Assert-LastExitCode "DICOM viewer infrastructure deployment"
